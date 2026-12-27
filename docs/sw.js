@@ -1,6 +1,6 @@
 // Funciona sin conexión. Sube VERSION al publicar cambios.
 const PREFIX = 'biblioteca-';
-const VERSION = PREFIX + 'v1';
+const VERSION = PREFIX + 'v2';
 const ASSETS = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));

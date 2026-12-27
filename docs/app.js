@@ -79,7 +79,7 @@ const PROMPT = `Estas son fotos de un mismo libro (portada y, a veces, contrapor
 - review: resumen de 2 a 4 frases, en el idioma del libro, hecho solo con el texto de la contraportada.
 Usa únicamente lo que se ve en las fotos. Si un dato no aparece o no se lee, deja la cadena vacía. No completes con lo que sepas del libro.`;
 
-async function readWithAI(photos) {
+async function callClaude(body) {
   const { key, model } = cfg();
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -89,31 +89,83 @@ async function readWithAI(photos) {
       'anthropic-version': '2026-10-21',
       'anthropic-dangerous-direct-browser-access': 'true',
     },
-    body: JSON.stringify({
-      model,
-      max_tokens: 8000,
-      output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
-      messages: [{ role: 'user', content: [
-        ...photos.map((p) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: p.split(',')[1] } })),
-        { type: 'text', text: PROMPT },
-      ] }],
-    }),
+    body: JSON.stringify({ model, max_tokens: 8000, output_config: { effort: 'low' }, ...body }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(res.status === 401 ? 'La clave de API no es válida.' : data.error?.message || `Error ${res.status}`);
+  return data;
+}
+
+async function readWithAI(photos) {
+  const data = await callClaude({
+    output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
+    messages: [{ role: 'user', content: [
+      ...photos.map((p) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: p.split(',')[1] } })),
+      { type: 'text', text: PROMPT },
+    ] }],
+  });
   if (data.stop_reason !== 'end_turn') throw new Error(`La IA no terminó la lectura (${data.stop_reason}).`);
   return JSON.parse(data.content.find((c) => c.type === 'text').text);
 }
 
-// Reseña de respaldo desde Open Library, para libros sin texto en la contraportada.
-async function catalogReview({ isbn, title, author }) {
-  const q = isbnOf(isbn) ? { isbn: isbnOf(isbn) } : { title, author };
+// ---------- búsqueda en internet ----------
+async function fromOpenLibrary({ isbn, title, author }) {
+  const n = isbnOf(isbn);
+  if (!n && !title) return {};
+  const q = n ? { isbn: n } : { title, author: author || '' };
   const get = async (u) => (await fetch(u)).json();
-  const s = await get('https://openlibrary.org/search.json?' + new URLSearchParams({ ...q, fields: 'key', limit: '1' }));
-  if (!s.docs?.length) return '';
-  const w = await get(`https://openlibrary.org${s.docs[0].key}.json`);
+  const s = await get('https://openlibrary.org/search.json?' + new URLSearchParams({ ...q, fields: 'key,title,author_name', limit: '1' }));
+  const doc = s.docs?.[0];
+  if (!doc) return {};
+  const w = await get(`https://openlibrary.org${doc.key}.json`).catch(() => ({}));
   const d = typeof w.description === 'string' ? w.description : w.description?.value;
-  return (d || '').split('\n\n')[0].slice(0, 600);
+  return { title: doc.title, author: (doc.author_name || []).join(', '), review: (d || '').split('\n\n')[0].slice(0, 600) };
+}
+
+async function fromWeb(b) {
+  const known = JSON.stringify({ isbn: b.isbn || '', title: b.title || '', author: b.author || '', language: b.language || '' });
+  const messages = [{ role: 'user', content: `Busca en internet este libro, primero por su ISBN y si no por título y autor: ${known}
+Responde solo con un objeto JSON con las claves title, author, language, review y url.
+review: resumen de 2 a 4 frases en el idioma del libro. url: la página donde lo confirmaste.
+Usa solo lo que digan las páginas encontradas sobre este mismo libro. Si no lo confirmas, deja la cadena vacía.` }];
+  for (let turn = 0; turn < 3; turn += 1) {
+    const data = await callClaude({ messages, tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }] });
+    if (data.stop_reason === 'pause_turn') { messages.push({ role: 'assistant', content: data.content }); continue; }
+    if (data.stop_reason !== 'end_turn') break;
+    const text = data.content.filter((c) => c.type === 'text').map((c) => c.text).join('');
+    const json = text.match(/\{[\s\S]*\}/);
+    if (!json) break;
+    const found = JSON.parse(json[0]);
+    return Object.fromEntries(Object.entries(found).filter(([, v]) => typeof v === 'string'));
+  }
+  return {};
+}
+
+const missing = (b) => !b.title || !b.author || !b.review;
+const webUrl = (u) => (/^https?:\/\//.test(u || '') ? u : '');
+
+// Rellena solo los campos vacíos: primero Open Library (gratis), luego búsqueda web con Claude.
+async function complete(book, say) {
+  const b = { ...book };
+  const problems = [];
+  const fill = (found, source) => {
+    for (const k of ['title', 'author', 'language', 'review']) {
+      if (!b[k] && found[k]) {
+        b[k] = found[k];
+        if (k === 'review') { b.reviewSource = source; b.reviewUrl = webUrl(found.url); }
+      }
+    }
+  };
+  if (!b.title && !isbnOf(b.isbn)) return { book: b, problems };
+  if (missing(b)) {
+    say('Buscando en Open Library…');
+    try { fill(await fromOpenLibrary(b), 'Open Library'); } catch { problems.push('Open Library no respondió.'); }
+  }
+  if (missing(b) && cfg().key) {
+    say('Buscando en internet…');
+    try { fill(await fromWeb(b), 'búsqueda en internet'); } catch (err) { problems.push(`Búsqueda en internet: ${err.message}`); }
+  }
+  return { book: b, problems };
 }
 
 // ---------- vistas ----------
@@ -145,22 +197,25 @@ views.list = () => {
   draw();
 };
 
+function photoPicker(photos, key, label, onReady) {
+  const img = h('img', { className: 'preview', hidden: true, alt: label });
+  const file = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      photos[key] = await resize(f, 1400);
+      if (key === 'front') photos.cover = await resize(f, 320, 0.75);
+      img.src = photos[key]; img.hidden = false; onReady?.();
+    } catch (err) { toast(err.message); }
+  } });
+  return h('div', {}, h('label', { className: 'btn' }, label, file), img);
+}
+
 views.add = () => {
   const photos = {};
   const room = input(cfg().room, { placeholder: 'Ej.: Sala', list: 'rooms' });
   const status = h('p', { className: 'muted' });
-  const picker = (key, label) => {
-    const img = h('img', { className: 'preview', hidden: true, alt: label });
-    const file = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true, onchange: async (e) => {
-      if (!e.target.files[0]) return;
-      try {
-        photos[key] = await resize(e.target.files[0], 1400);
-        if (key === 'front') photos.cover = await resize(e.target.files[0], 320, 0.75);
-        img.src = photos[key]; img.hidden = false; read.disabled = false;
-      } catch (err) { toast(err.message); }
-    } });
-    return h('div', {}, h('label', { className: 'btn' }, label, file), img);
-  };
+  const picker = (key, label) => photoPicker(photos, key, label, () => { read.disabled = false; });
   const next = (data) => {
     setCfg({ room: room.value.trim() });
     go('edit', { ...data, room: room.value.trim(), cover: photos.cover || '' });
@@ -171,12 +226,9 @@ views.add = () => {
     try {
       const d = await readWithAI([photos.front, photos.back].filter(Boolean));
       d.reviewSource = d.review ? 'contraportada' : '';
-      if (!d.review && (d.title || d.isbn)) {
-        status.textContent = 'Buscando reseña en Open Library…';
-        d.review = await catalogReview(d).catch(() => '');
-        if (d.review) d.reviewSource = 'Open Library';
-      }
-      if (read.isConnected) next(d);
+      const { book, problems } = await complete(d, (t) => { status.textContent = t; });
+      if (problems.length) alert(problems.join('\n'));
+      if (read.isConnected) next(book);
     } catch (err) { status.textContent = err.message; read.disabled = false; }
   } }, 'Leer con IA');
   show(h('h1', {}, 'Agregar libro'), field('Habitación', room),
@@ -190,19 +242,49 @@ views.edit = (b) => {
     title: input(b.title), author: input(b.author), isbn: input(b.isbn, { inputMode: 'numeric' }),
     language: input(b.language), room: input(b.room), review: h('textarea', { rows: 6, value: b.review || '' }),
   };
+  const photos = {};
+  const status = h('p', { className: 'muted' });
+  const cover = h('div', {}, b.cover ? thumb(b, true) : null);
+  const newCover = () => { if (photos.cover) { b = { ...b, cover: photos.cover }; cover.replaceChildren(thumb(b, true)); } };
+  const reviewLabel = h('span', {}, b.reviewSource ? `Reseña (fuente: ${b.reviewSource})` : 'Reseña');
+  let found = b.review || '';
+  const fillBtn = h('button', { onclick: async () => {
+    fillBtn.disabled = true;
+    const say = (t) => { status.textContent = t; };
+    try {
+      let data = { ...b, ...Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value.trim()])) };
+      const shots = [photos.front, photos.back].filter(Boolean);
+      if (shots.length) {
+        if (!cfg().key) throw new Error('Primero pega tu clave de API en Ajustes.');
+        say('Leyendo las fotos…');
+        const d = await readWithAI(shots);
+        for (const [k, v] of Object.entries(d)) if (!data[k] && v) { data[k] = v; if (k === 'review') data.reviewSource = 'contraportada'; }
+      }
+      const { book, problems } = await complete(data, say);
+      for (const [k, el] of Object.entries(f)) el.value = book[k] || '';
+      b = { ...b, reviewSource: book.reviewSource, reviewUrl: book.reviewUrl };
+      found = book.review || '';
+      reviewLabel.textContent = book.reviewSource ? `Reseña (fuente: ${book.reviewSource})` : 'Reseña';
+      say(problems.join(' ') || 'Listo. Revisa y toca Guardar.');
+    } catch (err) { say(err.message); }
+    fillBtn.disabled = false;
+  } }, 'Completar datos vacíos (IA e internet)');
   const save = async () => {
     const data = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value.trim()]));
     if (!data.title) { toast('Falta el título.'); return; }
     const dup = books.find((o) => o.id !== b.id && ((data.isbn && isbnOf(o.isbn) === isbnOf(data.isbn)) || (plain(o.title) === plain(data.title) && plain(o.author) === plain(data.author))));
     if (dup && !confirm(`Ya tienes “${dup.title}” (${dup.room || 'sin habitación'}). ¿Guardar otro ejemplar?`)) return;
     const book = { loans: [], added: today(), ...b, ...data, id: b.id || crypto.randomUUID(),
-      reviewSource: data.review === (b.review || '').trim() ? b.reviewSource || '' : '' };
+      reviewSource: data.review === found.trim() ? b.reviewSource || '' : '',
+      reviewUrl: data.review === found.trim() ? b.reviewUrl || '' : '' };
     try { await put(book); } catch { toast('No se pudo guardar.'); return; }
     toast('Guardado'); go(b.id ? 'detail' : 'add', book.id);
   };
-  show(h('h1', {}, b.id ? 'Editar libro' : 'Revisa antes de guardar'), b.cover ? thumb(b, true) : null,
+  show(h('h1', {}, b.id ? 'Editar libro' : 'Revisa antes de guardar'), cover,
+    h('div', { className: 'row' }, photoPicker(photos, 'front', b.cover ? '📷 Cambiar portada' : '📷 Agregar portada', newCover), photoPicker(photos, 'back', '📷 Contraportada')),
+    fillBtn, status,
     field('Título', f.title), field('Autor', f.author), field('ISBN', f.isbn), field('Idioma', f.language),
-    field('Habitación', f.room), field(b.reviewSource ? `Reseña (fuente: ${b.reviewSource})` : 'Reseña', f.review),
+    field('Habitación', f.room), field(reviewLabel, f.review),
     h('button', { className: 'primary', onclick: save }, 'Guardar'),
     h('button', { onclick: () => go(b.id ? 'detail' : 'add', b.id) }, 'Cancelar'));
 };
@@ -227,7 +309,7 @@ views.detail = (id) => {
   show(h('button', { onclick: () => go('list') }, '‹ Volver'), thumb(b, true), h('h1', {}, b.title),
     h('p', {}, b.author),
     h('p', { className: 'muted' }, [b.room, b.language, b.isbn && `ISBN ${b.isbn}`].filter(Boolean).join(' · ')),
-    b.review ? [h('p', {}, b.review), b.reviewSource ? h('p', { className: 'muted' }, `Fuente: ${b.reviewSource}`) : null] : null,
+    b.review ? [h('p', {}, b.review), b.reviewSource ? h('p', { className: 'muted' }, `Fuente: ${b.reviewSource} `, webUrl(b.reviewUrl) ? h('a', { href: b.reviewUrl, target: '_blank', rel: 'noopener noreferrer' }, 'ver página') : null) : null] : null,
     h('h2', {}, 'Préstamo'), lending,
     past.length ? [h('h2', {}, 'Historial'), past.map((l) => h('p', { className: 'muted' }, `${l.to}: ${l.date} → ${l.returned}`))] : null,
     h('button', { onclick: () => go('edit', b) }, 'Editar'),
