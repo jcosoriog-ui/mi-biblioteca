@@ -2,20 +2,49 @@
 const CFG = 'biblioteca-cfg';
 const $view = document.getElementById('view');
 let books = [];
+let locations = [];
 let db;
 
 // ---------- datos ----------
 const req = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
 function openDb() {
-  const r = indexedDB.open('mi-biblioteca', 1);
-  r.onupgradeneeded = () => r.result.createObjectStore('books', { keyPath: 'id' });
+  const r = indexedDB.open('mi-biblioteca', 2);
+  r.onupgradeneeded = (e) => {
+    if (e.oldVersion < 1) r.result.createObjectStore('books', { keyPath: 'id' });
+    r.result.createObjectStore('locations', { keyPath: 'name' });
+  };
   return req(r);
 }
-const store = (mode) => db.transaction('books', mode).objectStore('books');
+const store = (mode, name = 'books') => db.transaction(name, mode).objectStore(name);
 const done = (s) => new Promise((ok, no) => { s.transaction.oncomplete = ok; s.transaction.onabort = () => no(s.transaction.error); });
 async function reload() { books = (await req(store('readonly').getAll())).sort((a, b) => a.title.localeCompare(b.title, 'es')); }
 async function put(...items) { const s = store('readwrite'); const d = done(s); items.forEach((b) => s.put(b)); await d; await reload(); }
 async function remove(id) { const s = store('readwrite'); const d = done(s); s.delete(id); await d; await reload(); }
+async function reloadLocations() {
+  locations = (await req(store('readonly', 'locations').getAll())).map((l) => l.name).sort((a, b) => a.localeCompare(b, 'es'));
+}
+const findLocation = (name) => locations.find((l) => plain(l) === plain(name.trim()));
+// Devuelve el nombre del catálogo; si no existe, lo crea.
+async function addLocation(name) {
+  const clean = name.trim();
+  if (!clean) return '';
+  const existing = findLocation(clean);
+  if (existing) return existing;
+  const s = store('readwrite', 'locations'); const d = done(s); s.put({ name: clean }); await d; await reloadLocations();
+  return clean;
+}
+async function dropLocation(name) {
+  const s = store('readwrite', 'locations'); const d = done(s); s.delete(name); await d; await reloadLocations();
+}
+async function renameLocation(from, to) {
+  const clean = to.trim();
+  if (!clean || clean === from) return;
+  const other = locations.find((l) => l !== from && plain(l) === plain(clean));
+  if (other && !confirm(`“${other}” ya existe. ¿Mover ahí los libros de “${from}”?`)) return;
+  const target = other || await (async () => { await dropLocation(from); return addLocation(clean); })();
+  if (other) await dropLocation(from);
+  await put(...books.filter((b) => b.room === from).map((b) => ({ ...b, room: target })));
+}
 const cfg = () => ({ key: '', model: 'claude-haiku-5-5', room: '', ...JSON.parse(localStorage.getItem(CFG) || '{}') });
 const setCfg = (p) => localStorage.setItem(CFG, JSON.stringify({ ...cfg(), ...p }));
 
@@ -47,20 +76,24 @@ const thumb = (b, big) => (b.cover ? h('img', { src: b.cover, alt: '', className
 const field = (label, el) => h('label', {}, label, el);
 const input = (value = '', props = {}) => h('input', { value, ...props });
 
-function resize(file, max, quality = 0.85) {
+function loadImage(file) {
   return new Promise((ok, no) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
-      const k = Math.min(1, max / Math.max(img.width, img.height));
-      const c = h('canvas', { width: Math.round(img.width * k), height: Math.round(img.height * k) });
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url);
-      ok(c.toDataURL('image/jpeg', quality));
-    };
+    img.onload = () => { URL.revokeObjectURL(url); ok(img); };
     img.onerror = () => { URL.revokeObjectURL(url); no(new Error('No se pudo abrir la foto')); };
     img.src = url;
   });
+}
+function draw(source, width, height, max, quality = 0.85) {
+  const k = Math.min(1, max / Math.max(width, height));
+  const c = h('canvas', { width: Math.round(width * k), height: Math.round(height * k) });
+  c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', quality);
+}
+async function resize(file, max, quality) {
+  const img = await loadImage(file);
+  return draw(img, img.width, img.height, max, quality);
 }
 
 // ---------- lectura con IA ----------
@@ -170,7 +203,10 @@ async function complete(book, say) {
 
 // ---------- vistas ----------
 const views = {};
+let cleanup = null;
 function go(name, arg) {
+  cleanup?.(); cleanup = null;
+  document.querySelector('nav').hidden = name === 'camera';
   document.querySelectorAll('nav button').forEach((b) => b.toggleAttribute('aria-current', b.dataset.go === name));
   views[name](arg);
 }
@@ -178,7 +214,31 @@ function go(name, arg) {
 const filter = { q: '', room: '' };
 const row = (b, extra) => h('button', { className: 'book', onclick: () => go('detail', b.id) }, thumb(b),
   h('span', {}, h('strong', {}, b.title), h('br'), h('span', { className: 'muted' }, [b.author, b.room].filter(Boolean).join(' · ')), extra));
-const rooms = () => [...new Set(books.map((b) => b.room).filter(Boolean))].sort();
+
+// Selector de ubicación con opción de crear una nueva.
+function locationPicker(current) {
+  const NEW = '__new__';
+  const select = h('select', {});
+  const name = input('', { placeholder: 'Nombre de la nueva ubicación' });
+  let value = current || '';
+  const fillOptions = () => {
+    select.replaceChildren(h('option', { value: '' }, 'Sin ubicación'), ...locations.map((l) => h('option', { value: l }, l)), h('option', { value: NEW }, '➕ Agregar ubicación…'));
+    select.value = value;
+  };
+  const create = async () => {
+    if (!name.value.trim()) return;
+    value = await addLocation(name.value);
+    name.value = ''; box.hidden = true; fillOptions(); toast('Ubicación agregada');
+  };
+  const box = h('div', { hidden: true }, name, h('button', { onclick: create }, 'Agregar ubicación'));
+  select.addEventListener('change', () => {
+    box.hidden = select.value !== NEW;
+    if (box.hidden) value = select.value; else name.focus();
+  });
+  fillOptions();
+  // value() crea la ubicación escrita si se guarda sin tocar el botón.
+  return { el: h('div', {}, field('Ubicación', select), box), value: async () => { if (!box.hidden) await create(); return value; } };
+}
 
 views.list = () => {
   const out = h('div');
@@ -189,11 +249,13 @@ views.list = () => {
       ...found.map((b) => row(b, loanOf(b) ? h('span', { className: 'muted' }, ` · prestado a ${loanOf(b).to}`) : null)));
   };
   const room = h('select', { onchange: (e) => { filter.room = e.target.value; draw(); } },
-    h('option', { value: '' }, 'Todas las habitaciones'), rooms().map((r) => h('option', { value: r }, r)));
+    h('option', { value: '' }, 'Todas las ubicaciones'), locations.map((r) => h('option', { value: r }, r)));
+  if (!locations.includes(filter.room)) filter.room = '';
   room.value = filter.room;
-  show(h('h1', {}, 'Mi biblioteca'),
+  show(h('header', {}, h('h1', {}, 'Mi biblioteca'),
+    h('button', { className: 'add primary', 'aria-label': 'Agregar libro', onclick: () => go('camera') }, '+')),
     input(filter.q, { type: 'search', placeholder: 'Buscar título, autor o ISBN', oninput: (e) => { filter.q = e.target.value; draw(); } }),
-    field('Habitación', room), out);
+    field('Ubicación', room), out);
   draw();
 };
 
@@ -211,38 +273,83 @@ function photoPicker(photos, key, label, onReady) {
   return h('div', {}, h('label', { className: 'btn' }, label, file), img);
 }
 
-views.add = () => {
+views.camera = () => {
   const photos = {};
-  const room = input(cfg().room, { placeholder: 'Ej.: Sala', list: 'rooms' });
+  const steps = [['front', 'Foto de la portada'], ['back', 'Foto de la contraportada']];
+  let step = 0; let stream = null; let alive = true;
+  const title = h('h1', {});
+  const video = h('video', { autoplay: true, muted: true, playsInline: true });
   const status = h('p', { className: 'muted' });
-  const picker = (key, label) => photoPicker(photos, key, label, () => { read.disabled = false; });
-  const next = (data) => {
-    setCfg({ room: room.value.trim() });
-    go('edit', { ...data, room: room.value.trim(), cover: photos.cover || '' });
-  };
-  const read = h('button', { className: 'primary', disabled: true, onclick: async () => {
-    if (!cfg().key) { toast('Primero pega tu clave de API en Ajustes.'); return; }
-    read.disabled = true; status.textContent = 'Leyendo las fotos…';
+  const stop = () => { stream?.getTracks().forEach((t) => t.stop()); stream = null; };
+
+  const manual = () => go('edit', { room: cfg().room, cover: photos.cover || '' });
+  const process = async () => {
+    stop(); controls.hidden = true; video.hidden = true;
+    title.textContent = 'Procesando…';
+    const shots = [photos.front, photos.back].filter(Boolean);
+    if (!shots.length) return manual();
+    if (!cfg().key) { toast('Sin clave de API: completa los datos a mano.'); return manual(); }
     try {
-      const d = await readWithAI([photos.front, photos.back].filter(Boolean));
+      status.textContent = 'Leyendo las fotos…';
+      const d = await readWithAI(shots);
       d.reviewSource = d.review ? 'contraportada' : '';
       const { book, problems } = await complete(d, (t) => { status.textContent = t; });
+      if (!alive) return;
       if (problems.length) alert(problems.join('\n'));
-      if (read.isConnected) next(book);
-    } catch (err) { status.textContent = err.message; read.disabled = false; }
-  } }, 'Leer con IA');
-  show(h('h1', {}, 'Agregar libro'), field('Habitación', room),
-    h('datalist', { id: 'rooms' }, rooms().map((r) => h('option', { value: r }))),
-    h('div', { className: 'row' }, picker('front', '📷 Portada'), picker('back', '📷 Contraportada')),
-    read, status, h('button', { onclick: () => next({}) }, 'Ingresar a mano'));
+      go('edit', { ...book, room: cfg().room, cover: photos.cover || '' });
+    } catch (err) {
+      if (!alive) return;
+      title.textContent = 'No se pudo leer';
+      status.textContent = err.message;
+      retry.hidden = false;
+    }
+  };
+  const advance = () => { step += 1; if (step < steps.length) title.textContent = steps[step][1]; else process(); };
+  const save = (source, width, height) => {
+    const [key] = steps[step];
+    photos[key] = draw(source, width, height, 1600);
+    if (key === 'front') photos.cover = draw(source, width, height, 320, 0.75);
+    advance();
+  };
+  const shutter = h('button', { className: 'primary', disabled: true, onclick: () => save(video, video.videoWidth, video.videoHeight) }, 'Tomar foto');
+  video.addEventListener('loadeddata', () => { shutter.disabled = false; });
+  const file = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: async (e) => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    try { const img = await loadImage(f); save(img, img.width, img.height); } catch (err) { toast(err.message); }
+  } });
+  const controls = h('div', {}, shutter,
+    h('div', { className: 'row' }, h('label', { className: 'btn' }, 'Elegir foto', file), h('button', { onclick: advance }, 'Omitir')),
+    h('button', { onclick: manual }, 'Ingresar a mano'));
+  const retry = h('div', { hidden: true }, h('button', { className: 'primary', onclick: () => { retry.hidden = true; process(); } }, 'Reintentar'), h('button', { onclick: manual }, 'Ingresar a mano'));
+
+  title.textContent = steps[0][1];
+  show(h('button', { onclick: () => go('list') }, '‹ Cancelar'), title, video, status, controls, retry);
+
+  const start = async () => {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1920 } } });
+      if (!alive || step >= steps.length) { s.getTracks().forEach((t) => t.stop()); return; }
+      stop(); stream = s; video.srcObject = s; video.hidden = false;
+    } catch {
+      video.hidden = true; shutter.hidden = true;
+      status.textContent = 'No pude abrir la cámara. Usa “Elegir foto” o revisa el permiso de cámara.';
+    }
+  };
+  // iOS congela la cámara al salir de la app: se apaga y se vuelve a pedir.
+  const onVisibility = () => { if (step >= steps.length) return; if (document.hidden) { stop(); shutter.disabled = true; } else start(); };
+  document.addEventListener('visibilitychange', onVisibility);
+  cleanup = () => { alive = false; stop(); document.removeEventListener('visibilitychange', onVisibility); };
+  start();
 };
 
 views.edit = (b) => {
   const f = {
     title: input(b.title), author: input(b.author), isbn: input(b.isbn, { inputMode: 'numeric' }),
-    language: input(b.language), room: input(b.room), review: h('textarea', { rows: 6, value: b.review || '' }),
+    language: input(b.language), review: h('textarea', { rows: 6, value: b.review || '' }),
   };
   const photos = {};
+  const place = locationPicker(b.room);
   const status = h('p', { className: 'muted' });
   const cover = h('div', {}, b.cover ? thumb(b, true) : null);
   const newCover = () => { if (photos.cover) { b = { ...b, cover: photos.cover }; cover.replaceChildren(thumb(b, true)); } };
@@ -271,22 +378,24 @@ views.edit = (b) => {
   } }, 'Completar datos vacíos (IA e internet)');
   const save = async () => {
     const data = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value.trim()]));
+    data.room = await place.value();
     if (!data.title) { toast('Falta el título.'); return; }
     const dup = books.find((o) => o.id !== b.id && ((data.isbn && isbnOf(o.isbn) === isbnOf(data.isbn)) || (plain(o.title) === plain(data.title) && plain(o.author) === plain(data.author))));
-    if (dup && !confirm(`Ya tienes “${dup.title}” (${dup.room || 'sin habitación'}). ¿Guardar otro ejemplar?`)) return;
+    if (dup && !confirm(`Ya tienes “${dup.title}” (${dup.room || 'sin ubicación'}). ¿Guardar otro ejemplar?`)) return;
     const book = { loans: [], added: today(), ...b, ...data, id: b.id || crypto.randomUUID(),
       reviewSource: data.review === found.trim() ? b.reviewSource || '' : '',
       reviewUrl: data.review === found.trim() ? b.reviewUrl || '' : '' };
+    setCfg({ room: book.room });
     try { await put(book); } catch { toast('No se pudo guardar.'); return; }
-    toast('Guardado'); go(b.id ? 'detail' : 'add', book.id);
+    toast('Guardado'); go(b.id ? 'detail' : 'list', book.id);
   };
   show(h('h1', {}, b.id ? 'Editar libro' : 'Revisa antes de guardar'), cover,
     h('div', { className: 'row' }, photoPicker(photos, 'front', b.cover ? '📷 Cambiar portada' : '📷 Agregar portada', newCover), photoPicker(photos, 'back', '📷 Contraportada')),
     fillBtn, status,
     field('Título', f.title), field('Autor', f.author), field('ISBN', f.isbn), field('Idioma', f.language),
-    field('Habitación', f.room), field(reviewLabel, f.review),
+    place.el, field(reviewLabel, f.review),
     h('button', { className: 'primary', onclick: save }, 'Guardar'),
-    h('button', { onclick: () => go(b.id ? 'detail' : 'add', b.id) }, 'Cancelar'));
+    h('button', { onclick: () => go(b.id ? 'detail' : 'list', b.id) }, 'Cancelar'));
 };
 
 views.detail = (id) => {
@@ -316,6 +425,29 @@ views.detail = (id) => {
     h('button', { className: 'danger', onclick: async () => { if (confirm(`¿Eliminar “${b.title}”?`)) { await remove(id); go('list'); } } }, 'Eliminar'));
 };
 
+views.locations = () => {
+  const name = input('', { placeholder: 'Ej.: Sala, repisa 2' });
+  const add = async () => {
+    if (!name.value.trim()) return;
+    if (findLocation(name.value)) { toast('Esa ubicación ya existe.'); return; }
+    await addLocation(name.value); go('locations');
+  };
+  show(h('h1', {}, 'Ubicaciones'), field('Nueva ubicación', name), h('button', { className: 'primary', onclick: add }, 'Agregar'),
+    locations.length ? locations.map((l) => {
+      const count = books.filter((b) => b.room === l).length;
+      const edit = input(l);
+      const panel = h('div', { hidden: true }, edit,
+        h('button', { onclick: async () => { await renameLocation(l, edit.value); go('locations'); } }, 'Guardar nombre'),
+        h('button', { className: 'danger', onclick: async () => {
+          if (!confirm(`¿Eliminar “${l}”?${count ? ` ${count} libro(s) quedarán sin ubicación.` : ''}`)) return;
+          await dropLocation(l);
+          await put(...books.filter((b) => b.room === l).map((b) => ({ ...b, room: '' })));
+          go('locations');
+        } }, 'Eliminar'));
+      return h('div', {}, h('button', { className: 'item', onclick: () => { panel.hidden = !panel.hidden; } }, h('strong', {}, l), h('span', { className: 'muted' }, ` · ${count} libro(s)`)), panel);
+    }) : h('p', { className: 'muted' }, 'Aún no tienes ubicaciones.'));
+};
+
 views.loans = () => {
   const out = books.filter(loanOf).sort((a, b) => (loanOf(a).due || '9999').localeCompare(loanOf(b).due || '9999'));
   show(h('h1', {}, 'Préstamos'), out.length ? out.map((b) => {
@@ -325,7 +457,7 @@ views.loans = () => {
 };
 
 async function backup() {
-  const file = new File([JSON.stringify({ app: 'mi-biblioteca', books })], `biblioteca-${today()}.json`, { type: 'application/json' });
+  const file = new File([JSON.stringify({ app: 'mi-biblioteca', books, locations })], `biblioteca-${today()}.json`, { type: 'application/json' });
   if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file] }).catch(() => {}); return; }
   const a = h('a', { href: URL.createObjectURL(file), download: file.name });
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -335,7 +467,9 @@ async function restore(file) {
     const data = JSON.parse(await file.text());
     const ok = data.app === 'mi-biblioteca' && Array.isArray(data.books) && data.books.every((b) => typeof b.id === 'string' && typeof b.title === 'string');
     if (!ok) throw new Error();
-    await put(...data.books); toast(`${data.books.length} libros importados`); go('settings');
+    await put(...data.books);
+    for (const l of [...(data.locations || []), ...data.books.map((b) => b.room)]) if (typeof l === 'string') await addLocation(l);
+    toast(`${data.books.length} libros importados`); go('settings');
   } catch { toast('Ese archivo no es un respaldo válido.'); }
 }
 
@@ -358,6 +492,8 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
 (async () => {
   db = await openDb();
   await reload();
+  await reloadLocations();
+  for (const b of books) if (b.room) await addLocation(b.room);
   navigator.storage?.persist?.();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
   go('list');
