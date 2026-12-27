@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.anthropic.com https://openlibrary.org; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#1f5c4a">
+<title>Mi biblioteca</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main id="view"></main>
+<nav>
+  <button data-go="list">Libros</button>
+  <button data-go="add">Agregar</button>
+  <button data-go="loans">Préstamos</button>
+  <button data-go="settings">Ajustes</button>
+</nav>
+<div id="toast" role="status" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
